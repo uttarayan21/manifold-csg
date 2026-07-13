@@ -136,29 +136,59 @@ fn bail_with_diagnostics(ctx: &BuildContext, stage: &str, build_dir: &Path) -> !
 fn find_llvm() -> (PathBuf, PathBuf, Vec<PathBuf>) {
     let candidates = candidate_llvm_bin_dirs();
 
-    if let Ok(headers) = env::var("WASM_CXX_SHIM_LIBCXX_HEADERS") {
-        let headers = PathBuf::from(headers);
-        let clangpp = which("clang++")
-            .or_else(|| which("clang"))
-            .expect("clang++/clang not found on PATH");
+    // An explicit bin-dir override is authoritative: resolve clang++ from it
+    // alone and hard-error if it isn't there. We never silently fall through to
+    // a $PATH clang — that could pick up an unrelated wrapped clang (e.g. a Nix
+    // cc-wrapper injecting host hardening / -isystem flags fatal to a wasm
+    // compile), the exact footgun this override exists to avoid. The shim's
+    // cmake toolchain resolves clang from the same var, so both stay in step.
+    if let Ok(dir) = env::var("WASM_CXX_SHIM_LLVM_BIN_DIR") {
+        let bin_dir = PathBuf::from(&dir);
+        let clangpp = bin_dir.join("clang++");
+        assert!(
+            clangpp.exists(),
+            "WASM_CXX_SHIM_LLVM_BIN_DIR={dir} does not contain clang++"
+        );
+        // An explicit headers override wins (e.g. a bin dir of symlinks/wrappers
+        // with no adjacent headers); otherwise derive them from the LLVM root.
+        let headers = env::var("WASM_CXX_SHIM_LIBCXX_HEADERS")
+            .map(PathBuf::from)
+            .ok()
+            .or_else(|| libcxx_headers_near(&bin_dir))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no libc++ headers (include/c++/v1) found near \
+                     WASM_CXX_SHIM_LLVM_BIN_DIR={dir}; set WASM_CXX_SHIM_LIBCXX_HEADERS"
+                )
+            });
         warn_if_system_libcxx(&headers);
         return (clangpp, headers, candidates);
     }
 
+    // No bin-dir override: a headers-only override still works, with clang
+    // auto-detected from the known-location ladder (then PATH as last resort).
+    if let Ok(headers) = env::var("WASM_CXX_SHIM_LIBCXX_HEADERS") {
+        let headers = PathBuf::from(headers);
+        let clangpp = candidates
+            .iter()
+            .map(|d| d.join("clang++"))
+            .find(|c| c.exists())
+            .or_else(|| which("clang++"))
+            .or_else(|| which("clang"))
+            .expect("clang++/clang not found");
+        warn_if_system_libcxx(&headers);
+        return (clangpp, headers, candidates);
+    }
+
+    // Fully unconfigured: walk the known LLVM locations for a clang++ that
+    // ships libc++ headers next to it.
     for bin_dir in &candidates {
-        let clangpp = bin_dir.join("clang++");
-        if !clangpp.exists() {
+        if !bin_dir.join("clang++").exists() {
             continue;
         }
-        let llvm_root = bin_dir.parent().unwrap();
-        // LLVM ships libc++ headers either at <root>/include/c++/v1 or
-        // <root>/lib/c++/v1, depending on layout. Try both.
-        for rel in ["include/c++/v1", "lib/c++/v1"] {
-            let headers = llvm_root.join(rel);
-            if headers.join("vector").exists() {
-                warn_if_system_libcxx(&headers);
-                return (clangpp, headers, candidates);
-            }
+        if let Some(headers) = libcxx_headers_near(bin_dir) {
+            warn_if_system_libcxx(&headers);
+            return (bin_dir.join("clang++"), headers, candidates);
         }
     }
 
@@ -172,6 +202,16 @@ fn find_llvm() -> (PathBuf, PathBuf, Vec<PathBuf>) {
          (and ensure ../include/c++/v1 contains libc++ headers).\n\
          See docs/plans/wasm-unknown-unknown.md."
     );
+}
+
+/// libc++ headers ship at `<llvm_root>/include/c++/v1` or `<root>/lib/c++/v1`
+/// depending on layout; return the first that actually contains headers.
+fn libcxx_headers_near(bin_dir: &Path) -> Option<PathBuf> {
+    let llvm_root = bin_dir.parent()?;
+    ["include/c++/v1", "lib/c++/v1"]
+        .into_iter()
+        .map(|rel| llvm_root.join(rel))
+        .find(|h| h.join("vector").exists())
 }
 
 /// Warn if `headers` (after symlink resolution) lives under a system
@@ -273,6 +313,11 @@ pub fn build_wasm_unknown_unknown() {
     // when the user changes their LLVM install pointer.
     println!("cargo:rerun-if-env-changed=WASM_CXX_SHIM_LLVM_BIN_DIR");
     println!("cargo:rerun-if-env-changed=WASM_CXX_SHIM_LIBCXX_HEADERS");
+    // Offline/hermetic-build overrides (Nix, air-gapped CI): pre-supplied
+    // wasm-cxx-shim checkout + FetchContent source dirs for manifold/Clipper2.
+    println!("cargo:rerun-if-env-changed=WASM_CXX_SHIM_SRC_DIR");
+    println!("cargo:rerun-if-env-changed=MANIFOLD_WASM_SOURCE_DIR");
+    println!("cargo:rerun-if-env-changed=CLIPPER2_WASM_SOURCE_DIR");
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let wasm_dir = manifest_dir.join("wasm32-uu");
@@ -314,36 +359,54 @@ pub fn build_wasm_unknown_unknown() {
         );
     }
 
-    // ---- Stage 1: clone + build wasm-cxx-shim ---------------------------
+    // ---- Stage 1: obtain + build wasm-cxx-shim --------------------------
+    //
+    // Offline/hermetic builds (Nix, air-gapped CI) can pre-supply the shim
+    // checkout via WASM_CXX_SHIM_SRC_DIR to skip the network clone; it must
+    // match WASM_CXX_SHIM_TAG. Otherwise we clone it into OUT_DIR as before.
+    // Either way the shim is compiled out-of-source into OUT_DIR, so a
+    // read-only (nix store) source tree is fine.
 
-    let shim_src = out_dir.join("wasm-cxx-shim-src");
     let shim_build = out_dir.join("wasm-cxx-shim-build");
-    let shim_stamp = out_dir.join(".shim-version-stamp");
-    let shim_old = std::fs::read_to_string(&shim_stamp).unwrap_or_default();
-    if shim_old.trim() != WASM_CXX_SHIM_TAG && shim_src.exists() {
-        let _ = std::fs::remove_dir_all(&shim_src);
-        let _ = std::fs::remove_dir_all(&shim_build);
-    }
-    if !shim_src.join("CMakeLists.txt").exists() {
-        // Partial clone from a previous failed run? Wipe and retry.
-        if shim_src.exists() {
+    let shim_src = if let Ok(dir) = env::var("WASM_CXX_SHIM_SRC_DIR") {
+        let dir = PathBuf::from(dir);
+        assert!(
+            dir.join("CMakeLists.txt").exists(),
+            "WASM_CXX_SHIM_SRC_DIR={} does not contain a wasm-cxx-shim checkout \
+             (no CMakeLists.txt)",
+            dir.display()
+        );
+        dir
+    } else {
+        let shim_src = out_dir.join("wasm-cxx-shim-src");
+        let shim_stamp = out_dir.join(".shim-version-stamp");
+        let shim_old = std::fs::read_to_string(&shim_stamp).unwrap_or_default();
+        if shim_old.trim() != WASM_CXX_SHIM_TAG && shim_src.exists() {
             let _ = std::fs::remove_dir_all(&shim_src);
+            let _ = std::fs::remove_dir_all(&shim_build);
         }
-        let status = Command::new("git")
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                WASM_CXX_SHIM_TAG,
-                WASM_CXX_SHIM_GIT,
-                shim_src.to_str().unwrap(),
-            ])
-            .status()
-            .expect("failed to run git clone for wasm-cxx-shim");
-        assert!(status.success(), "git clone wasm-cxx-shim failed");
-        let _ = std::fs::write(&shim_stamp, WASM_CXX_SHIM_TAG);
-    }
+        if !shim_src.join("CMakeLists.txt").exists() {
+            // Partial clone from a previous failed run? Wipe and retry.
+            if shim_src.exists() {
+                let _ = std::fs::remove_dir_all(&shim_src);
+            }
+            let status = Command::new("git")
+                .args([
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    WASM_CXX_SHIM_TAG,
+                    WASM_CXX_SHIM_GIT,
+                    shim_src.to_str().unwrap(),
+                ])
+                .status()
+                .expect("failed to run git clone for wasm-cxx-shim");
+            assert!(status.success(), "git clone wasm-cxx-shim failed");
+            let _ = std::fs::write(&shim_stamp, WASM_CXX_SHIM_TAG);
+        }
+        shim_src
+    };
 
     let shim_toolchain = shim_src.join("cmake/toolchain-wasm32.cmake");
     assert!(
@@ -397,23 +460,43 @@ pub fn build_wasm_unknown_unknown() {
 
     let manifold_build = out_dir.join("manifold-build-wasm32-uu");
 
+    let mut cfg_args: Vec<String> = vec![
+        "-S".into(),
+        wasm_dir.to_str().unwrap().into(),
+        "-B".into(),
+        manifold_build.to_str().unwrap().into(),
+        format!("-DCMAKE_TOOLCHAIN_FILE={}", shim_toolchain.display()),
+        "-DCMAKE_BUILD_TYPE=Release".into(),
+        format!("-DWASM_CXX_SHIM_DIR={}", shim_src.display()),
+        format!("-DWASM32_UU_INC_DIR={}", wasm_dir.join("include").display()),
+        format!("-DLIBCXX_HEADERS={}", libcxx_headers.display()),
+        // Override the shim's tested-pin default so wasm-uu builds
+        // against the same manifold pin as host. Otherwise our FFI
+        // declarations target the host's (newer) C API surface and
+        // the wasm link fails with unresolved imports.
+        format!("-DMANIFOLD_GIT_TAG={}", crate::MANIFOLD_VERSION),
+    ];
+
+    // Offline FetchContent overrides for hermetic builds (Nix, air-gapped
+    // CI): redirect manifold's + Clipper2's FetchContent at pre-fetched
+    // source trees and forbid network access. When CLIPPER2_WASM_SOURCE_DIR
+    // is set it MUST already carry manifold's CLIPPER2_NO_IOSTREAM patch — a
+    // SOURCE_DIR override makes FetchContent skip the declared PATCH_COMMAND.
+    let mut offline = false;
+    if let Ok(dir) = env::var("MANIFOLD_WASM_SOURCE_DIR") {
+        cfg_args.push(format!("-DFETCHCONTENT_SOURCE_DIR_MANIFOLD={dir}"));
+        offline = true;
+    }
+    if let Ok(dir) = env::var("CLIPPER2_WASM_SOURCE_DIR") {
+        cfg_args.push(format!("-DFETCHCONTENT_SOURCE_DIR_CLIPPER2={dir}"));
+        offline = true;
+    }
+    if offline {
+        cfg_args.push("-DFETCHCONTENT_FULLY_DISCONNECTED=ON".into());
+    }
+
     let status = Command::new("cmake")
-        .args([
-            "-S",
-            wasm_dir.to_str().unwrap(),
-            "-B",
-            manifold_build.to_str().unwrap(),
-            &format!("-DCMAKE_TOOLCHAIN_FILE={}", shim_toolchain.display()),
-            "-DCMAKE_BUILD_TYPE=Release",
-            &format!("-DWASM_CXX_SHIM_DIR={}", shim_src.display()),
-            &format!("-DWASM32_UU_INC_DIR={}", wasm_dir.join("include").display()),
-            &format!("-DLIBCXX_HEADERS={}", libcxx_headers.display()),
-            // Override the shim's tested-pin default so wasm-uu builds
-            // against the same manifold pin as host. Otherwise our FFI
-            // declarations target the host's (newer) C API surface and
-            // the wasm link fails with unresolved imports.
-            &format!("-DMANIFOLD_GIT_TAG={}", crate::MANIFOLD_VERSION),
-        ])
+        .args(&cfg_args)
         .args(crate::cmake_launcher_args())
         .status()
         .expect("failed to run cmake configure for manifold (wasm32-uu)");
